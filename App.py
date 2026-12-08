@@ -57,34 +57,30 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # =========================================================
-# 2. KONEKSI WEB3.PY & SMART CONTRACT
+# 2. KONEKSI WEB3.PY (SEPOLIA) & SMART CONTRACT
 # =========================================================
 
-RPC_URL = "http://127.0.0.1:8545"
+RPC_URL = st.secrets["SEPOLIA_RPC_URL"]
+RAW_CONTRACT_ADDRESS = st.secrets["CONTRACT_ADDRESS"]
 PROJECT_DIR = Path(__file__).parent
-DEPLOYMENT_PATH = PROJECT_DIR / "deployment.json"
-ARTIFACT_PATH = (
-    PROJECT_DIR
-    / "artifacts"
-    / "contracts"
-    / "LandRegistryChain.sol"
-    / "LandRegistryChain.json"
-)
+ABI_PATH = PROJECT_DIR / "abi" / "LandRegistryChain.json"
 
-w3 = Web3(Web3.HTTPProvider(RPC_URL, request_kwargs={"timeout": 5}))
+w3 = Web3(Web3.HTTPProvider(RPC_URL, request_kwargs={"timeout": 15}))
 
 if not w3.is_connected():
-    st.error("🚨 Hardhat Node tidak terhubung. Jalankan 'npx hardhat node' pada Terminal 1.")
+    st.error("🚨 RPC Sepolia tidak terhubung. Periksa SEPOLIA_RPC_URL di secrets.toml.")
     st.stop()
 
-if not DEPLOYMENT_PATH.exists() or not ARTIFACT_PATH.exists():
-    st.error("⚠️ Berkas deployment.json atau Artifact ABI tidak ditemukan. Jalankan compile & deploy terlebih dahulu.")
+if w3.eth.chain_id != 11155111:
+    st.error(f"🚨 Jaringan salah (Chain ID: {w3.eth.chain_id}). Pastikan terhubung ke Sepolia (11155111).")
     st.stop()
 
-with open(DEPLOYMENT_PATH, "r") as f:
-    CONTRACT_ADDRESS = Web3.to_checksum_address(json.load(f)["address"])
+if not ABI_PATH.exists():
+    st.error("⚠️ File abi/LandRegistryChain.json tidak ditemukan. Salin artifact JSON ke folder abi/.")
+    st.stop()
 
-with open(ARTIFACT_PATH, "r") as f:
+CONTRACT_ADDRESS = Web3.to_checksum_address(RAW_CONTRACT_ADDRESS)
+with open(ABI_PATH, "r") as f:
     CONTRACT_ABI = json.load(f)["abi"]
 
 contract = w3.eth.contract(address=CONTRACT_ADDRESS, abi=CONTRACT_ABI)
@@ -93,6 +89,69 @@ try:
     bpn_admin = contract.functions.bpnAdmin().call()
 except Exception:
     bpn_admin = "Unknown"
+
+
+def render_metamask_tx_button(button_label: str, func_name: str, args_list: list, btn_id: str, color: str = "#1e3c72"):
+    """Komponen browser untuk mengeksekusi transaksi tulis via MetaMask (ethers.js v6)."""
+    abi_json = json.dumps(CONTRACT_ABI)
+    args_json = json.dumps(args_list)
+    html_code = f"""
+    <div style="font-family: sans-serif; margin-top: 8px;">
+      <button id="{btn_id}" style="width: 100%; padding: 11px 18px; background-color: {color}; color: white; border: none; border-radius: 8px; font-size: 15px; font-weight: bold; cursor: pointer;">
+        {button_label}
+      </button>
+      <div id="status-{btn_id}" style="margin-top: 10px; font-size: 13px; color: #2d3748; word-break: break-all;"></div>
+    </div>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/ethers/6.13.2/ethers.umd.min.js"></script>
+    <script>
+      function getEthereumProvider() {{
+        if (window.ethereum) return window.ethereum;
+        try {{
+          if (window.parent && window.parent.ethereum) return window.parent.ethereum;
+        }} catch (e) {{}}
+        return null;
+      }}
+
+      document.getElementById("{btn_id}").onclick = async () => {{
+        const statusEl = document.getElementById("status-{btn_id}");
+        const eth = getEthereumProvider();
+        if (!eth) {{
+          statusEl.innerHTML = "<span style='color:#e53e3e;'>❌ Ekstensi MetaMask tidak ditemukan! Pastikan akses iframe diizinkan atau refresh halaman.</span>";
+          return;
+        }}
+        try {{
+          statusEl.innerHTML = "⏳ Menghubungkan ke MetaMask...";
+          await eth.request({{ method: "eth_requestAccounts" }});
+
+          const chainId = await eth.request({{ method: "eth_chainId" }});
+          if (chainId !== "0xaa36a7") {{
+            statusEl.innerHTML = "🔄 Meminta MetaMask berpindah ke jaringan Sepolia...";
+            await eth.request({{
+              method: "wallet_switchEthereumChain",
+              params: [{{ chainId: "0xaa36a7" }}],
+            }});
+          }}
+
+          const provider = new ethers.BrowserProvider(eth);
+          const signer = await provider.getSigner();
+          const contract = new ethers.Contract("{CONTRACT_ADDRESS}", {abi_json}, signer);
+          const args = {args_json};
+
+          statusEl.innerHTML = "🦊 Silakan konfirmasi transaksi pada pop-up MetaMask...";
+          const tx = await contract["{func_name}"](...args);
+          statusEl.innerHTML = "⛏️ Transaksi dikirim! Menunggu konfirmasi blok Sepolia...<br>TX Hash: <code>" + tx.hash + "</code>";
+          const receipt = await tx.wait();
+          statusEl.innerHTML = "<span style='color:#2f855a; font-weight:bold;'>✅ Transaksi Berhasil!</span><br>TX Hash: <a href='https://sepolia.etherscan.io/tx/" + receipt.hash + "' target='_blank'>" + receipt.hash + "</a><br><i>Klik tombol 'Muat Ulang Data Blockchain' di sidebar untuk melihat perubahan.</i>";
+        }} catch (err) {{
+          console.error(err);
+          const msg = err.reason || err.shortMessage || err.message || "Transaksi dibatalkan/gagal";
+          statusEl.innerHTML = "<span style='color:#e53e3e;'>❌ Gagal: " + msg + "</span>";
+        }}
+      }};
+    </script>
+    """
+    components.html(html_code, height=130)
+
 
 def fetch_all_certificates():
     """Mengambil seluruh daftar sertifikat yang sudah terdaftar dari smart contract."""
@@ -123,7 +182,7 @@ def fetch_all_certificates():
 with st.sidebar:
     st.image("https://img.icons8.com/color/96/land-sales.png", width=70)
     st.title("LandRegistryChain")
-    st.caption("Sistem Anti-Mafia Tanah Berbasis NFT")
+    st.caption("Sistem Anti-Mafia Tanah Berbasis NFT (Sepolia Testnet)")
     st.divider()
 
     st.markdown("### 🌐 Status Blockchain")
@@ -132,10 +191,14 @@ with st.sidebar:
     col_sb2.metric("Block", w3.eth.block_number)
 
     st.markdown("### 📍 Smart Contract")
-    st.caption("Alamat Kontrak Aktif:")
+    st.caption("Alamat Kontrak Aktif (Sepolia):")
     st.code(CONTRACT_ADDRESS, language="text")
+    st.markdown(f"[🔎 Lihat di Sepolia Etherscan](https://sepolia.etherscan.io/address/{CONTRACT_ADDRESS})")
     st.caption("Otoritas Admin BPN:")
     st.code(bpn_admin, language="text")
+
+    if st.button("🔄 Muat Ulang Data Blockchain", use_container_width=True):
+        st.rerun()
 
 # =========================================================
 # 4. HEADER & WALLET CONNECTION
@@ -144,7 +207,7 @@ with st.sidebar:
 st.markdown("""
 <div class="header-card">
     <h1 class="header-title">📜 Portal Pendaftaran & Verifikasi Tanah Digital</h1>
-    <p class="header-subtitle">Implementasi UI LandRegistryChain — Transparansi Kepemilikan & Audit Pertanahan Berbasis Blockchain</p>
+    <p class="header-subtitle">Implementasi UI LandRegistryChain (Ethereum Sepolia) — Transparansi Kepemilikan & Audit Pertanahan</p>
 </div>
 """, unsafe_allow_html=True)
 
@@ -158,17 +221,23 @@ metamask_html = """
 <script>
   function getEthereum() {
     if (window.ethereum) return window.ethereum;
-    if (window.parent && window.parent.ethereum) return window.parent.ethereum;
+    try {
+      if (window.parent && window.parent.ethereum) return window.parent.ethereum;
+    } catch (e) {}
     return null;
+  }
+  async function updateWalletUI(accounts) {
+    const eth = getEthereum();
+    const chainId = await eth.request({ method: 'eth_chainId' });
+    const netText = chainId === '0xaa36a7' ? 'Sepolia ✅' : 'Bukan Sepolia ⚠️ (Ganti ke Sepolia)';
+    document.getElementById("wallet-addr").innerHTML = "🟢 Wallet: <code style='color:#2b6cb0'>" + accounts[0] + "</code> | Jaringan: <b>" + netText + "</b>";
   }
   async function checkWallet() {
     const eth = getEthereum();
     if (eth) {
       try {
         const accounts = await eth.request({ method: 'eth_accounts' });
-        if (accounts.length > 0) {
-          document.getElementById("wallet-addr").innerHTML = "🟢 Wallet Terhubung: <code style='color:#2b6cb0'>" + accounts[0] + "</code>";
-        }
+        if (accounts.length > 0) await updateWalletUI(accounts);
       } catch (err) { console.error(err); }
     }
   }
@@ -177,7 +246,7 @@ metamask_html = """
     if (eth) {
       try {
         const accounts = await eth.request({ method: 'eth_requestAccounts' });
-        document.getElementById("wallet-addr").innerHTML = "🟢 Wallet Terhubung: <code style='color:#2b6cb0'>" + accounts[0] + "</code>";
+        await updateWalletUI(accounts);
       } catch (err) { alert(err.message); }
     } else {
       alert("Ekstensi MetaMask tidak terdeteksi!");
@@ -189,7 +258,7 @@ metamask_html = """
 components.html(metamask_html, height=72)
 
 # =========================================================
-# 5. NAVIGASI 5 HALAMAN SESUAI MODUL 11-12
+# 5. NAVIGASI 5 HALAMAN
 # =========================================================
 
 tab_dash, tab_detail, tab_mint, tab_transfer, tab_history = st.tabs([
@@ -201,7 +270,7 @@ tab_dash, tab_detail, tab_mint, tab_transfer, tab_history = st.tabs([
 ])
 
 # ---------------------------------------------------------
-# PAGE 1: DASHBOARD & DATA MANAGEMENT (TABEL ASET TANAH)
+# PAGE 1: DASHBOARD & DATA MANAGEMENT
 # ---------------------------------------------------------
 with tab_dash:
     st.subheader("Ringkasan Sistem & Daftar Bidang Tanah Terdaftar")
@@ -224,7 +293,7 @@ with tab_dash:
         df = pd.DataFrame(all_certs)
         st.dataframe(df, use_container_width=True, hide_index=True)
     else:
-        st.info("Belum ada bidang tanah yang didaftarkan. Silakan terbitkan sertifikat pertama melalui tab **Registrasi & Pembatalan (BPN)**.")
+        st.info("Belum ada bidang tanah yang didaftarkan di kontrak Sepolia ini. Silakan terbitkan sertifikat pertama melalui tab **Registrasi & Pembatalan (BPN)**.")
 
 # ---------------------------------------------------------
 # PAGE 2: DETAIL DATA SERTIFIKAT
@@ -270,91 +339,68 @@ with tab_detail:
 # ---------------------------------------------------------
 with tab_mint:
     st.subheader("Registrasi Sertifikat Tanah Baru (Otoritas BPN)")
-    with st.form("form_mint_land"):
-        c1, c2 = st.columns(2)
-        with c1:
-            nib_in = st.text_input("NIB (Nomor Identifikasi Bidang)", value="32.09.01.001.2026")
-            lokasi_in = st.text_input("Lokasi Lengkap Bidang Tanah", value="Jl. Tuparev No. 70, Cirebon")
-        with c2:
-            luas_in = st.number_input("Luas Bidang Tanah (m²)", min_value=1, value=250, step=10)
-            pemilik_in = st.text_input("Alamat Wallet Pemilik Sah (0x...)", placeholder="0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266")
-        uri_in = st.text_input("Hash / Metadata URI Dokumen", value="ipfs://QmSertifikatTanah001")
+    st.caption(f"Pastikan wallet MetaMask yang aktif adalah Admin BPN: `{bpn_admin}`")
+    c1, c2 = st.columns(2)
+    with c1:
+        nib_in = st.text_input("NIB (Nomor Identifikasi Bidang)", value="32.09.01.001.2026")
+        lokasi_in = st.text_input("Lokasi Lengkap Bidang Tanah", value="Jl. Tuparev No. 70, Cirebon")
+    with c2:
+        luas_in = st.number_input("Luas Bidang Tanah (m²)", min_value=1, value=250, step=10)
+        pemilik_in = st.text_input("Alamat Wallet Pemilik Sah (0x...)", value="0x46c7cAd745B60D9D7d2A481C72Aa1F374db0f519")
+    uri_in = st.text_input("Hash / Metadata URI Dokumen", value="ipfs://QmSertifikatTanah001")
 
-        submit_mint = st.form_submit_button("✍️ Terbitkan Sertifikat (Mint NFT)", type="primary", use_container_width=True)
-
-        if submit_mint:
-            if not nib_in.strip() or not lokasi_in.strip() or not pemilik_in.strip():
-                st.error("⚠️ Validasi Gagal: NIB, Lokasi, dan Alamat Wallet Pemilik wajib diisi.")
-            elif not Web3.is_address(pemilik_in.strip()):
-                st.error("⚠️ Validasi Gagal: Format alamat wallet Ethereum tidak valid.")
-            else:
-                with st.spinner("Menunggu konfirmasi transaksi minting..."):
-                    try:
-                        target_addr = Web3.to_checksum_address(pemilik_in.strip())
-                        tx_hash = contract.functions.mintCertificate(
-                            nib_in.strip(), target_addr, lokasi_in.strip(), int(luas_in), uri_in.strip()
-                        ).transact({"from": bpn_admin})
-                        receipt = w3.eth.wait_for_transaction_receipt(tx_hash)
-                        st.success(f"✅ Sertifikat berhasil diterbitkan! TX Hash: `{receipt.transactionHash.hex()}`")
-                    except Exception as e:
-                        st.error(f"❌ Transaksi ditolak smart contract: {e}")
+    if not nib_in.strip() or not lokasi_in.strip() or not Web3.is_address(pemilik_in.strip()):
+        st.warning("⚠️ Lengkapi NIB, Lokasi, dan pastikan Alamat Wallet Pemilik valid (0x...).")
+    else:
+        target_addr = Web3.to_checksum_address(pemilik_in.strip())
+        render_metamask_tx_button(
+            button_label="🦊 Terbitkan Sertifikat via MetaMask (Mint NFT)",
+            func_name="mintCertificate",
+            args_list=[nib_in.strip(), target_addr, lokasi_in.strip(), int(luas_in), uri_in.strip()],
+            btn_id="btn-mint-tx",
+            color="#1e3c72"
+        )
 
     st.divider()
     st.subheader("Pembatalan Sertifikat Bermasalah (Revoke — Khusus BPN)")
-    with st.form("form_revoke_land"):
-        r1, r2 = st.columns([1, 2])
-        with r1:
-            revoke_id = st.number_input("Token ID yang Dibatalkan", min_value=1, step=1, value=1)
-        with r2:
-            alasan_in = st.text_input("Alasan Pembatalan Resmi", placeholder="Contoh: Putusan Pengadilan Sengketa Lahan")
-        submit_revoke = st.form_submit_button("🚫 Batalkan Sertifikat", use_container_width=True)
+    r1, r2 = st.columns([1, 2])
+    with r1:
+        revoke_id = st.number_input("Token ID yang Dibatalkan", min_value=1, step=1, value=1)
+    with r2:
+        alasan_in = st.text_input("Alasan Pembatalan Resmi", placeholder="Contoh: Putusan Pengadilan Sengketa Lahan")
 
-        if submit_revoke:
-            if not alasan_in.strip():
-                st.error("⚠️ Validasi Gagal: Alasan pembatalan wajib diisi.")
-            else:
-                with st.spinner("Memproses pembatalan sertifikat..."):
-                    try:
-                        tx_hash = contract.functions.revokeCertificate(
-                            int(revoke_id), alasan_in.strip()
-                        ).transact({"from": bpn_admin})
-                        receipt = w3.eth.wait_for_transaction_receipt(tx_hash)
-                        st.success(f"✅ Sertifikat #{revoke_id} berhasil dibatalkan. TX Hash: `{receipt.transactionHash.hex()}`")
-                    except Exception as e:
-                        st.error(f"❌ Pembatalan gagal: {e}")
+    if not alasan_in.strip():
+        st.caption("Isi alasan pembatalan terlebih dahulu untuk mengaktifkan tombol transaksi.")
+    else:
+        render_metamask_tx_button(
+            button_label="🦊 Batalkan Sertifikat via MetaMask (Revoke)",
+            func_name="revokeCertificate",
+            args_list=[int(revoke_id), alasan_in.strip()],
+            btn_id="btn-revoke-tx",
+            color="#c53030"
+        )
 
 # ---------------------------------------------------------
 # PAGE 4: OWNERSHIP TRANSFER
 # ---------------------------------------------------------
 with tab_transfer:
     st.subheader("Pemindahan Hak Kepemilikan Sertifikat")
-    st.info("🛡️ Proteksi Anti-Mafia: Transaksi hanya berhasil jika pengirim adalah pemilik sah NFT saat ini.")
+    st.info("🛡️ Proteksi Anti-Mafia: Transaksi ditandatangani langsung oleh pemilik sah melalui MetaMask.")
 
-    with st.form("form_transfer_land"):
-        tr_id = st.number_input("Token ID Sertifikat", min_value=1, step=1, value=1)
-        t1, t2 = st.columns(2)
-        with t1:
-            sender_in = st.text_input("Alamat Wallet Pemilik Saat Ini (Pengirim)", placeholder="0x...")
-        with t2:
-            receiver_in = st.text_input("Alamat Wallet Pemilik Baru (Penerima)", placeholder="0x...")
+    tr_id = st.number_input("Token ID Sertifikat", min_value=1, step=1, value=1)
+    receiver_in = st.text_input("Alamat Wallet Pemilik Baru (Penerima 0x...)", placeholder="0x...")
 
-        submit_tr = st.form_submit_button("🔄 Proses Transfer Kepemilikan", type="primary", use_container_width=True)
-
-        if submit_tr:
-            if not Web3.is_address(sender_in.strip()) or not Web3.is_address(receiver_in.strip()):
-                st.error("⚠️ Validasi Gagal: Pastikan alamat pengirim dan penerima adalah alamat wallet yang valid.")
-            else:
-                with st.spinner("Memverifikasi kepemilikan & mengirim transaksi..."):
-                    try:
-                        s_addr = Web3.to_checksum_address(sender_in.strip())
-                        r_addr = Web3.to_checksum_address(receiver_in.strip())
-                        tx_hash = contract.functions.transferCertificateOwnership(
-                            int(tr_id), r_addr
-                        ).transact({"from": s_addr})
-                        receipt = w3.eth.wait_for_transaction_receipt(tx_hash)
-                        st.success(f"🎉 Kepemilikan berhasil dipindahkan! TX Hash: `{receipt.transactionHash.hex()}`")
-                    except Exception as e:
-                        st.error(f"🛡️ Transaksi Diblokir Smart Contract: {e}")
+    if not Web3.is_address(receiver_in.strip()):
+        st.caption("Masukkan alamat wallet penerima yang valid (0x...) untuk memunculkan tombol transfer.")
+    else:
+        r_addr = Web3.to_checksum_address(receiver_in.strip())
+        render_metamask_tx_button(
+            button_label="🦊 Proses Transfer Kepemilikan via MetaMask",
+            func_name="transferCertificateOwnership",
+            args_list=[int(tr_id), r_addr],
+            btn_id="btn-transfer-tx",
+            color="#2f855a"
+        )
 
 # ---------------------------------------------------------
 # PAGE 5: OWNERSHIP HISTORY (IMMUTABLE AUDIT LOG)
